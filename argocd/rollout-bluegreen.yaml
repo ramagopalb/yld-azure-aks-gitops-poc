@@ -1,0 +1,130 @@
+---
+# Argo Rollouts — Blue/Green Deployment Strategy
+#
+# Demonstrates zero-downtime Blue/Green deployments with:
+# - Automated promotion after analysis success
+# - Rollback on failed analysis (e.g., error rate > 1%)
+# - Preview service for pre-promotion validation
+
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: yld-app
+  namespace: production
+  labels:
+    app: yld-app
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: yld-app
+  template:
+    metadata:
+      labels:
+        app: yld-app
+    spec:
+      containers:
+        - name: app
+          image: yldpocacr.azurecr.io/yld-app:latest
+          ports:
+            - containerPort: 8080
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+
+  strategy:
+    blueGreen:
+      # Service that receives live production traffic (green)
+      activeService: yld-app-active
+      # Service that receives preview traffic (blue being validated)
+      previewService: yld-app-preview
+      # Auto-promote after analysis passes
+      autoPromotionEnabled: false    # Require explicit promotion in production
+      autoPromotionSeconds: 300      # Auto-promote after 5 minutes in staging
+      # Scale down old (blue) replicas after promotion
+      scaleDownDelaySeconds: 30
+      previewReplicaCount: 2
+
+      # Pre-promotion analysis — must pass to promote
+      prePromotionAnalysis:
+        templates:
+          - templateName: yld-success-rate
+        args:
+          - name: service-name
+            value: yld-app-preview
+
+      # Post-promotion analysis — rollback if degradation detected
+      postPromotionAnalysis:
+        templates:
+          - templateName: yld-success-rate
+        args:
+          - name: service-name
+            value: yld-app-active
+
+---
+# ─── Active (green) service ───────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: yld-app-active
+  namespace: production
+spec:
+  selector:
+    app: yld-app
+  ports:
+    - port: 80
+      targetPort: 8080
+
+---
+# ─── Preview (blue) service ───────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: yld-app-preview
+  namespace: production
+spec:
+  selector:
+    app: yld-app
+  ports:
+    - port: 80
+      targetPort: 8080
+
+---
+# ─── AnalysisTemplate — HTTP success rate check ───────────────────────────────
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: yld-success-rate
+  namespace: production
+spec:
+  args:
+    - name: service-name
+  metrics:
+    - name: success-rate
+      interval: 30s
+      count: 5
+      successCondition: result[0] >= 0.99    # 99% success rate required
+      failureLimit: 1
+      provider:
+        prometheus:
+          address: http://kube-prometheus-stack-prometheus.monitoring:9090
+          query: |
+            sum(rate(http_requests_total{service="{{args.service-name}}",status!~"5.."}[2m]))
+            /
+            sum(rate(http_requests_total{service="{{args.service-name}}"}[2m]))

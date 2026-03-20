@@ -1,0 +1,132 @@
+---
+# Prometheus SLO Recording Rules — YLD Platform POC
+#
+# Defines SLO recording rules, error budget metrics, and burn rate alerts
+# following the Google SRE error budget model.
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: yld-platform-slos
+  namespace: monitoring
+  labels:
+    prometheus: kube-prometheus
+    role: alert-rules
+    app.kubernetes.io/name: yld-slos
+spec:
+  groups:
+
+    # ─── SLO: HTTP Availability (99.9% target) ────────────────────────────────
+    - name: yld.slo.availability
+      interval: 30s
+      rules:
+
+        # 5-minute request success rate
+        - record: yld:http_request_success_rate:rate5m
+          expr: |
+            sum(rate(http_requests_total{namespace=~"production|staging",status!~"5.."}[5m]))
+            /
+            sum(rate(http_requests_total{namespace=~"production|staging"}[5m]))
+
+        # 1-hour success rate (for burn rate calculation)
+        - record: yld:http_request_success_rate:rate1h
+          expr: |
+            sum(rate(http_requests_total{namespace=~"production|staging",status!~"5.."}[1h]))
+            /
+            sum(rate(http_requests_total{namespace=~"production|staging"}[1h]))
+
+        # Error budget remaining (monthly window, 99.9% SLO)
+        # error_budget_remaining = 1 - (1 - success_rate_28d) / (1 - 0.999)
+        - record: yld:error_budget_remaining:ratio
+          expr: |
+            1 - (
+              (1 - sum(rate(http_requests_total{namespace="production",status!~"5.."}[28d]))
+                  / sum(rate(http_requests_total{namespace="production"}[28d])))
+              / (1 - 0.999)
+            )
+
+        # Fast burn rate (1h window, > 14x normal burn = page immediately)
+        - record: yld:error_budget_burn_rate:1h
+          expr: |
+            (1 - yld:http_request_success_rate:rate1h) / (1 - 0.999)
+
+    # ─── SLO Alerts ───────────────────────────────────────────────────────────
+    - name: yld.slo.alerts
+      rules:
+
+        - alert: YLDHighErrorBudgetBurnRate
+          expr: yld:error_budget_burn_rate:1h > 14
+          for: 2m
+          labels:
+            severity: critical
+            slo: availability
+          annotations:
+            summary: "High error budget burn rate — page immediately"
+            description: "Error budget burning at {{ $value | humanize }}x the normal rate. At this rate, the monthly budget will be exhausted in {{ (1 / $value * 720) | humanize }} hours."
+            runbook: "https://runbooks.yld.internal/slo-burn-rate"
+
+        - alert: YLDMediumErrorBudgetBurnRate
+          expr: yld:error_budget_burn_rate:1h > 6
+          for: 15m
+          labels:
+            severity: warning
+            slo: availability
+          annotations:
+            summary: "Elevated error budget burn rate — investigate"
+            description: "Error budget burning at {{ $value | humanize }}x the normal rate."
+            runbook: "https://runbooks.yld.internal/slo-burn-rate"
+
+        - alert: YLDErrorBudgetAlmostExhausted
+          expr: yld:error_budget_remaining:ratio < 0.1
+          for: 5m
+          labels:
+            severity: warning
+            slo: availability
+          annotations:
+            summary: "Error budget < 10% remaining for the month"
+            description: "Only {{ $value | humanizePercentage }} of the monthly error budget remains. Freeze non-critical deployments."
+            runbook: "https://runbooks.yld.internal/error-budget-low"
+
+    # ─── MTTR / MTTI Tracking ─────────────────────────────────────────────────
+    - name: yld.slo.mttr
+      rules:
+
+        # Track incident duration via AlertManager alert state transitions
+        - record: yld:alert_duration_seconds:avg
+          expr: |
+            avg(
+              (time() - ALERTS{alertstate="firing",severity="critical"})
+            ) by (alertname)
+
+        # Incidents resolved in last 30 days (MTTR approximation)
+        - record: yld:mttr_seconds:avg30d
+          expr: |
+            avg_over_time(
+              avg(time() - ALERTS{alertstate="firing",severity="critical"}) by (alertname)[30d:5m]
+            )
+
+    # ─── Platform Health Recordings ───────────────────────────────────────────
+    - name: yld.platform.health
+      interval: 60s
+      rules:
+
+        - record: yld:pod_availability_ratio
+          expr: |
+            sum(kube_pod_status_ready{condition="true",namespace=~"production|staging"})
+            /
+            sum(kube_pod_status_ready{namespace=~"production|staging"})
+
+        - record: yld:deployment_rollout_success_ratio
+          expr: |
+            sum(kube_deployment_status_replicas_available{namespace=~"production|staging"})
+            /
+            sum(kube_deployment_spec_replicas{namespace=~"production|staging"})
+
+        - alert: YLDPodAvailabilityLow
+          expr: yld:pod_availability_ratio < 0.9
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Pod availability below 90% in production/staging"
+            description: "Only {{ $value | humanizePercentage }} of pods are ready."

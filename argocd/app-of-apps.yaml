@@ -1,0 +1,44 @@
+---
+# ArgoCD App of Apps — YLD Azure AKS GitOps Platform POC
+#
+# Root Application that manages all child Applications declaratively.
+# Any change to this repo automatically syncs to the cluster.
+
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: yld-platform-root
+  namespace: argocd
+  labels:
+    app.kubernetes.io/name: yld-platform-root
+    app.kubernetes.io/managed-by: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+
+  source:
+    repoURL: https://github.com/ramagopalb/yld-azure-aks-gitops-poc
+    targetRevision: main
+    path: argocd
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+
+  syncPolicy:
+    automated:
+      prune: true        # Remove resources not in Git
+      selfHeal: true     # Re-sync if cluster drifts from Git
+      allowEmpty: false
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - PrunePropagationPolicy=foreground
+      - PruneLast=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 3m

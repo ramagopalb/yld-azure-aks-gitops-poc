@@ -1,0 +1,125 @@
+---
+# PostgreSQL Backup CronJob — automated daily backups to Azure Blob Storage
+#
+# Runs pg_dump, compresses with gzip, uploads to Azure Storage,
+# and retains 7 days of backups.
+
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup
+  namespace: data
+  labels:
+    app: postgres-backup
+    tier: database
+spec:
+  schedule: "0 2 * * *"          # 02:00 UTC daily
+  concurrencyPolicy: Forbid       # Don't overlap backups
+  failedJobsHistoryLimit: 3
+  successfulJobsHistoryLimit: 3
+  startingDeadlineSeconds: 300    # 5-minute window to start
+
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 3600  # Kill if running > 1 hour
+      template:
+        metadata:
+          labels:
+            app: postgres-backup
+        spec:
+          restartPolicy: OnFailure
+          serviceAccountName: postgres-backup-sa
+
+          containers:
+            - name: backup
+              image: postgres:15-alpine
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -e
+
+                  BACKUP_FILE="postgres-$(date +%Y%m%d-%H%M%S).sql.gz"
+                  STORAGE_URL="https://${STORAGE_ACCOUNT}.blob.core.windows.net/${STORAGE_CONTAINER}"
+
+                  echo "[$(date)] Starting PostgreSQL backup..."
+
+                  # Dump and compress
+                  pg_dump \
+                    --host=postgres.data.svc.cluster.local \
+                    --username="${POSTGRES_USER}" \
+                    --dbname="${POSTGRES_DB}" \
+                    --no-password \
+                    --format=custom \
+                    | gzip > "/tmp/${BACKUP_FILE}"
+
+                  echo "[$(date)] Backup file: /tmp/${BACKUP_FILE} ($(du -sh /tmp/${BACKUP_FILE} | cut -f1))"
+
+                  # Upload to Azure Blob Storage using az CLI
+                  az storage blob upload \
+                    --account-name "${STORAGE_ACCOUNT}" \
+                    --container-name "${STORAGE_CONTAINER}" \
+                    --name "${BACKUP_FILE}" \
+                    --file "/tmp/${BACKUP_FILE}" \
+                    --auth-mode login
+
+                  echo "[$(date)] Upload complete: ${STORAGE_URL}/${BACKUP_FILE}"
+
+                  # Prune backups older than 7 days
+                  CUTOFF_DATE=$(date -d '7 days ago' +%Y%m%d)
+                  az storage blob list \
+                    --account-name "${STORAGE_ACCOUNT}" \
+                    --container-name "${STORAGE_CONTAINER}" \
+                    --auth-mode login \
+                    --query "[?name < 'postgres-${CUTOFF_DATE}'].name" \
+                    --output tsv | while read -r blob; do
+                      az storage blob delete \
+                        --account-name "${STORAGE_ACCOUNT}" \
+                        --container-name "${STORAGE_CONTAINER}" \
+                        --name "$blob" \
+                        --auth-mode login
+                      echo "[$(date)] Deleted old backup: $blob"
+                  done
+
+                  echo "[$(date)] Backup job completed successfully."
+
+              env:
+                - name: POSTGRES_USER
+                  valueFrom:
+                    configMapKeyRef:
+                      name: postgres-config
+                      key: POSTGRES_USER
+                - name: POSTGRES_DB
+                  valueFrom:
+                    configMapKeyRef:
+                      name: postgres-config
+                      key: POSTGRES_DB
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-secret
+                      key: POSTGRES_PASSWORD
+                - name: STORAGE_ACCOUNT
+                  value: "yldpocbackups"
+                - name: STORAGE_CONTAINER
+                  value: "postgres-backups"
+
+              resources:
+                requests:
+                  cpu: "100m"
+                  memory: "128Mi"
+                limits:
+                  cpu: "500m"
+                  memory: "512Mi"
+
+---
+# Service Account with Workload Identity annotation for Azure Blob access
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: postgres-backup-sa
+  namespace: data
+  annotations:
+    azure.workload.identity/client-id: "${BACKUP_WORKLOAD_IDENTITY_CLIENT_ID}"
+  labels:
+    azure.workload.identity/use: "true"

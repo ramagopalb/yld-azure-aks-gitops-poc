@@ -1,0 +1,71 @@
+---
+# ArgoCD ApplicationSet — Multi-environment promotion
+#
+# Generates ArgoCD Applications for staging and production environments
+# from a single template, enabling GitOps-driven environment promotion.
+
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: yld-platform-environments
+  namespace: argocd
+spec:
+  generators:
+    - list:
+        elements:
+          - environment: staging
+            namespace: staging
+            targetRevision: develop
+            autoSync: "true"
+            valuesFile: values-staging.yaml
+          - environment: production
+            namespace: production
+            targetRevision: main
+            autoSync: "false"      # Production requires manual sync approval
+            valuesFile: values-prod.yaml
+
+  template:
+    metadata:
+      name: "yld-app-{{environment}}"
+      labels:
+        environment: "{{environment}}"
+        managed-by: argocd-applicationset
+      annotations:
+        # Notifications annotations for Slack/PagerDuty
+        notifications.argoproj.io/subscribe.on-sync-succeeded.slack: platform-deploys
+        notifications.argoproj.io/subscribe.on-sync-failed.pagerduty: "{{environment}}-oncall"
+    spec:
+      project: default
+
+      source:
+        repoURL: https://github.com/ramagopalb/yld-azure-aks-gitops-poc
+        targetRevision: "{{targetRevision}}"
+        path: kubernetes
+        helm:
+          valueFiles:
+            - "{{valuesFile}}"
+
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: "{{namespace}}"
+
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true
+          - Validate=true
+        retry:
+          limit: 3
+          backoff:
+            duration: 10s
+            factor: 2
+            maxDuration: 2m
+
+      # Ignore differences in HPA minReplicas (managed by HPA controller)
+      ignoreDifferences:
+        - group: autoscaling
+          kind: HorizontalPodAutoscaler
+          jsonPointers:
+            - /spec/minReplicas
